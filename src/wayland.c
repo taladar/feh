@@ -1083,9 +1083,14 @@ static void keyboard_keymap(void * data __attribute__((unused)),
 	if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size) {
 		map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
 		if (map != MAP_FAILED) {
-			if (map[size - 1] == '\0')
-				keymap = xkb_keymap_new_from_string(wl.xkb, map,
-					XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+			/*
+			 * The keymap need not be NUL-terminated: e.g. Smithay
+			 * based compositors omit the terminator for wl_keyboard
+			 * versions before 7. Parse it with its explicit length.
+			 */
+			size_t length = strnlen(map, size);
+			keymap = xkb_keymap_new_from_buffer(wl.xkb, map, length,
+				XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
 			munmap(map, size);
 		}
 	}
