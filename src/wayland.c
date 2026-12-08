@@ -94,7 +94,28 @@ struct feh_wl_popup {
 	struct surface surface;
 	struct xdg_surface *xdg;
 	struct xdg_popup *popup;
-	int grabbed;
+	char *grab_seat;
+};
+
+/*
+ * Every advertised seat is bound, since keyboard focus is per seat: a
+ * compositor may offer additional seats (e.g. for input injection) which
+ * send key events to a surface the main seat has not focused. Pointer and
+ * touch are taken from the first seat offering them.
+ */
+struct seat {
+	struct wl_list link;
+	struct wl_seat *proxy;
+	uint32_t id;
+	char *name;
+	struct wl_keyboard *keyboard;
+	struct surface *keyboard_focus;
+	struct xkb_keymap *keymap;
+	struct xkb_state *state;
+	struct xkb_compose_state *compose;
+	uint32_t repeat_key;
+	int repeating, repeat_rate, repeat_delay;
+	double repeat_at;
 };
 
 static struct {
@@ -106,18 +127,15 @@ static struct {
 	struct wp_fractional_scale_manager_v1 *scale_manager;
 	struct xdg_wm_base *shell;
 	struct libdecor *decor;
-	struct wl_seat *seat;
-	uint32_t seat_id;
-	char *seat_name;
+	struct seat *pointer_seat, *touch_seat, *input_seat;
 	struct wl_pointer *pointer;
-	struct wl_keyboard *keyboard;
 	struct wl_touch *touch;
 	struct wp_cursor_shape_manager_v1 *cursor_manager;
 	struct wp_cursor_shape_device_v1 *cursor_device;
 	struct wl_cursor_theme *cursor_theme;
 	int cursor_scale;
 	struct wl_surface *cursor_surface;
-	struct surface *pointer_focus, *keyboard_focus, *touch_focus;
+	struct surface *pointer_focus, *touch_focus;
 	uint32_t enter_serial, input_serial;
 	int pointer_x, pointer_y, touch_id;
 	struct {
@@ -125,14 +143,8 @@ static struct {
 		int discrete, stopped;
 	} axes[2];
 	struct xkb_context *xkb;
-	struct xkb_keymap *keymap;
-	struct xkb_state *state;
 	struct xkb_compose_table *compose_table;
-	struct xkb_compose_state *compose;
-	uint32_t repeat_key;
-	int repeating, repeat_rate, repeat_delay;
-	double repeat_at;
-	struct wl_list outputs, surfaces;
+	struct wl_list outputs, surfaces, seats;
 } wl;
 
 static void present(struct surface *s);
@@ -363,12 +375,15 @@ static void surface_init(struct surface * s)
 static void surface_destroy(struct surface * s)
 {
 	struct output_ref *ref, *next;
+	struct seat *seat;
 
 	if (wl.pointer_focus == s)
 		wl.pointer_focus = NULL;
-	if (wl.keyboard_focus == s) {
-		wl.keyboard_focus = NULL;
-		wl.repeating = 0;
+	wl_list_for_each(seat, &wl.seats, link) {
+		if (seat->keyboard_focus == s) {
+			seat->keyboard_focus = NULL;
+			seat->repeating = 0;
+		}
 	}
 	if (wl.touch_focus == s)
 		wl.touch_focus = NULL;
@@ -757,13 +772,13 @@ void feh_wl_menu_show(feh_menu * m)
 		XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
 	m->wl->popup = xdg_surface_get_popup(m->wl->xdg, parent, positioner);
 	xdg_popup_add_listener(m->wl->popup, &popup_listener, m);
-	if (wl.seat && wl.input_serial)
-		xdg_popup_grab(m->wl->popup, wl.seat, wl.input_serial);
+	if (wl.input_seat && wl.input_serial)
+		xdg_popup_grab(m->wl->popup, wl.input_seat->proxy, wl.input_serial);
 	xdg_positioner_destroy(positioner);
 	wl_surface_commit(m->wl->surface.proxy);
-	if (!m->prev && wl.seat_name) {
-		libdecor_frame_popup_grab(m->fehwin->wl->frame, wl.seat_name);
-		m->wl->grabbed = 1;
+	if (!m->prev && wl.input_seat && wl.input_seat->name) {
+		m->wl->grab_seat = estrdup(wl.input_seat->name);
+		libdecor_frame_popup_grab(m->fehwin->wl->frame, m->wl->grab_seat);
 	}
 	return;
 }
@@ -772,8 +787,10 @@ void feh_wl_menu_hide(feh_menu * m)
 {
 	if (!m->wl)
 		return;
-	if (m->wl->grabbed)
-		libdecor_frame_popup_ungrab(m->fehwin->wl->frame, wl.seat_name);
+	if (m->wl->grab_seat) {
+		libdecor_frame_popup_ungrab(m->fehwin->wl->frame, m->wl->grab_seat);
+		free(m->wl->grab_seat);
+	}
 	xdg_popup_destroy(m->wl->popup);
 	xdg_surface_destroy(m->wl->xdg);
 	surface_destroy(&m->wl->surface);
@@ -801,24 +818,25 @@ void feh_wl_menu_redraw(feh_menu * m)
 	return;
 }
 
-static unsigned int modifiers(void)
+static unsigned int modifiers(struct seat * seat)
 {
 	unsigned int state = 0;
 
-	if (!wl.state)
+	if (!seat || !seat->state)
 		return(0);
-	if (xkb_state_mod_name_is_active(wl.state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0)
+	if (xkb_state_mod_name_is_active(seat->state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0)
 		state |= ShiftMask;
-	if (xkb_state_mod_name_is_active(wl.state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
+	if (xkb_state_mod_name_is_active(seat->state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
 		state |= ControlMask;
-	if (xkb_state_mod_name_is_active(wl.state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0)
+	if (xkb_state_mod_name_is_active(seat->state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0)
 		state |= Mod1Mask;
-	if (xkb_state_mod_name_is_active(wl.state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0)
+	if (xkb_state_mod_name_is_active(seat->state, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0)
 		state |= Mod4Mask;
 	return(state);
 }
 
-static void pointer_event(struct surface * s, int type, unsigned int button, int x, int y)
+static void pointer_event(struct seat * seat, struct surface * s, int type, unsigned int button,
+		int x, int y)
 {
 	XEvent event;
 
@@ -850,13 +868,13 @@ static void pointer_event(struct surface * s, int type, unsigned int button, int
 		event.xmotion.window = s->window->win;
 		event.xmotion.x = x;
 		event.xmotion.y = y;
-		event.xmotion.state = modifiers();
+		event.xmotion.state = modifiers(seat);
 	} else {
 		event.xbutton.window = s->window->win;
 		event.xbutton.x = x;
 		event.xbutton.y = y;
 		event.xbutton.button = button;
-		event.xbutton.state = modifiers();
+		event.xbutton.state = modifiers(seat);
 	}
 	if (ev_handler[type])
 		ev_handler[type](&event);
@@ -968,7 +986,7 @@ static void pointer_motion(void * data __attribute__((unused)),
 {
 	wl.pointer_x = wl_fixed_to_int(x);
 	wl.pointer_y = wl_fixed_to_int(y);
-	pointer_event(wl.pointer_focus, MotionNotify, 0, wl.pointer_x, wl.pointer_y);
+	pointer_event(wl.pointer_seat, wl.pointer_focus, MotionNotify, 0, wl.pointer_x, wl.pointer_y);
 	return;
 }
 
@@ -978,8 +996,10 @@ static void pointer_button(void * data __attribute__((unused)),
 {
 	unsigned int number;
 
-	if (state == WL_POINTER_BUTTON_STATE_PRESSED)
+	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		wl.input_serial = serial;
+		wl.input_seat = wl.pointer_seat;
+	}
 
 	switch (button) {
 	case BTN_LEFT:
@@ -996,7 +1016,7 @@ static void pointer_button(void * data __attribute__((unused)),
 		break;
 	}
 	if (number)
-		pointer_event(wl.pointer_focus,
+		pointer_event(wl.pointer_seat, wl.pointer_focus,
 				state == WL_POINTER_BUTTON_STATE_PRESSED ? ButtonPress : ButtonRelease, number,
 				wl.pointer_x, wl.pointer_y);
 	return;
@@ -1030,8 +1050,8 @@ static void pointer_frame(void * data __attribute__((unused)),
 		wl.axes[axis].stopped = 0;
 		button = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? (steps > 0 ? 5 : 4) : (steps > 0 ? 7 : 6);
 		for (int i = 0; i < abs(steps); i++) {
-			pointer_event(wl.pointer_focus, ButtonPress, button, wl.pointer_x, wl.pointer_y);
-			pointer_event(wl.pointer_focus, ButtonRelease, button, wl.pointer_x, wl.pointer_y);
+			pointer_event(wl.pointer_seat, wl.pointer_focus, ButtonPress, button, wl.pointer_x, wl.pointer_y);
+			pointer_event(wl.pointer_seat, wl.pointer_focus, ButtonRelease, button, wl.pointer_x, wl.pointer_y);
 		}
 	}
 	return;
@@ -1072,10 +1092,18 @@ static const struct wl_pointer_listener pointer_listener = {
 	.axis_discrete = pointer_axis_discrete,
 };
 
-static void keyboard_keymap(void * data __attribute__((unused)),
-		struct wl_keyboard * keyboard __attribute__((unused)), uint32_t format, int32_t fd,
-		uint32_t size)
+static void keyboard_reset(struct seat * seat)
 {
+	seat->repeating = 0;
+	if (seat->compose)
+		xkb_compose_state_reset(seat->compose);
+	return;
+}
+
+static void keyboard_keymap(void * data, struct wl_keyboard * keyboard __attribute__((unused)),
+		uint32_t format, int32_t fd, uint32_t size)
+{
+	struct seat *seat = data;
 	char *map;
 	struct xkb_keymap *keymap = NULL;
 	struct xkb_state *state;
@@ -1100,66 +1128,62 @@ static void keyboard_keymap(void * data __attribute__((unused)),
 		xkb_keymap_unref(keymap);
 		keymap = NULL;
 	}
-	xkb_state_unref(wl.state);
-	xkb_keymap_unref(wl.keymap);
-	wl.keymap = keymap;
-	wl.state = state;
-	wl.repeating = 0;
-	if (wl.compose)
-		xkb_compose_state_reset(wl.compose);
+	xkb_state_unref(seat->state);
+	xkb_keymap_unref(seat->keymap);
+	seat->keymap = keymap;
+	seat->state = state;
+	keyboard_reset(seat);
 	return;
 }
 
-static void keyboard_enter(void * data __attribute__((unused)),
-		struct wl_keyboard * keyboard __attribute__((unused)),
+static void keyboard_enter(void * data, struct wl_keyboard * keyboard __attribute__((unused)),
 		uint32_t serial __attribute__((unused)), struct wl_surface * surface,
 		struct wl_array * keys __attribute__((unused)))
 {
-	wl.keyboard_focus = find_surface(surface);
-	wl.repeating = 0;
-	if (wl.compose)
-		xkb_compose_state_reset(wl.compose);
+	struct seat *seat = data;
+
+	seat->keyboard_focus = find_surface(surface);
+	keyboard_reset(seat);
 	return;
 }
 
-static void keyboard_leave(void * data __attribute__((unused)),
-		struct wl_keyboard * keyboard __attribute__((unused)),
+static void keyboard_leave(void * data, struct wl_keyboard * keyboard __attribute__((unused)),
 		uint32_t serial __attribute__((unused)), struct wl_surface * surface __attribute__((unused)))
 {
-	wl.keyboard_focus = NULL;
-	wl.repeating = 0;
-	if (wl.compose)
-		xkb_compose_state_reset(wl.compose);
+	struct seat *seat = data;
+
+	seat->keyboard_focus = NULL;
+	keyboard_reset(seat);
 	return;
 }
 
-static void emit_key(uint32_t key)
+static void emit_key(struct seat * seat, uint32_t key)
 {
 	char text[128];
 	int length;
-	unsigned int state = modifiers();
+	unsigned int state = modifiers(seat);
 	xkb_keysym_t sym;
 	winwidget w;
 
-	if ((!wl.keyboard_focus && !menu_root) || !wl.state)
+	if ((!seat->keyboard_focus && !menu_root) || !seat->state)
 		return;
-	w = menu_root ? menu_root->fehwin : wl.keyboard_focus->window;
-	if (!w && wl.keyboard_focus->menu)
-		w = wl.keyboard_focus->menu->fehwin;
-	sym = xkb_state_key_get_one_sym(wl.state, key);
-	length = xkb_state_key_get_utf8(wl.state, key, text, sizeof(text));
-	if (wl.compose && w && w->caption_entry && !menu_root) {
-		xkb_compose_state_feed(wl.compose, sym);
-		switch (xkb_compose_state_get_status(wl.compose)) {
+	w = menu_root ? menu_root->fehwin : seat->keyboard_focus->window;
+	if (!w && seat->keyboard_focus->menu)
+		w = seat->keyboard_focus->menu->fehwin;
+	sym = xkb_state_key_get_one_sym(seat->state, key);
+	length = xkb_state_key_get_utf8(seat->state, key, text, sizeof(text));
+	if (seat->compose && w && w->caption_entry && !menu_root) {
+		xkb_compose_state_feed(seat->compose, sym);
+		switch (xkb_compose_state_get_status(seat->compose)) {
 		case XKB_COMPOSE_COMPOSING:
 			return;
 		case XKB_COMPOSE_COMPOSED:
-			sym = xkb_compose_state_get_one_sym(wl.compose);
-			length = xkb_compose_state_get_utf8(wl.compose, text, sizeof(text));
-			xkb_compose_state_reset(wl.compose);
+			sym = xkb_compose_state_get_one_sym(seat->compose);
+			length = xkb_compose_state_get_utf8(seat->compose, text, sizeof(text));
+			xkb_compose_state_reset(seat->compose);
 			break;
 		case XKB_COMPOSE_CANCELLED:
-			xkb_compose_state_reset(wl.compose);
+			xkb_compose_state_reset(seat->compose);
 			return;
 		default:
 			break;
@@ -1178,45 +1202,50 @@ static void emit_key(uint32_t key)
 	return;
 }
 
-static void keyboard_key(void * data __attribute__((unused)),
-		struct wl_keyboard * keyboard __attribute__((unused)), uint32_t serial,
-		uint32_t time __attribute__((unused)), uint32_t key, uint32_t state)
+static void keyboard_key(void * data, struct wl_keyboard * keyboard __attribute__((unused)),
+		uint32_t serial, uint32_t time __attribute__((unused)), uint32_t key, uint32_t state)
 {
+	struct seat *seat = data;
+
 	key += 8;
 	if (state == WL_KEYBOARD_KEY_STATE_RELEASED) {
-		if (key == wl.repeat_key)
-			wl.repeating = 0;
+		if (key == seat->repeat_key)
+			seat->repeating = 0;
 		return;
 	}
-	if (!wl.keymap)
+	if (!seat->keymap)
 		return;
 	wl.input_serial = serial;
-	if (wl.repeat_rate > 0 && xkb_keymap_key_repeats(wl.keymap, key)) {
-		wl.repeating = 1;
-		wl.repeat_key = key;
-		wl.repeat_at = monotonic_time() + wl.repeat_delay / 1000.0;
+	wl.input_seat = seat;
+	if (seat->repeat_rate > 0 && xkb_keymap_key_repeats(seat->keymap, key)) {
+		seat->repeating = 1;
+		seat->repeat_key = key;
+		seat->repeat_at = monotonic_time() + seat->repeat_delay / 1000.0;
 	}
-	emit_key(key);
+	emit_key(seat, key);
 	return;
 }
 
-static void keyboard_modifiers(void * data __attribute__((unused)),
-		struct wl_keyboard * keyboard __attribute__((unused)),
+static void keyboard_modifiers(void * data, struct wl_keyboard * keyboard __attribute__((unused)),
 		uint32_t serial __attribute__((unused)), uint32_t depressed, uint32_t latched,
 		uint32_t locked, uint32_t group)
 {
-	if (wl.state)
-		xkb_state_update_mask(wl.state, depressed, latched, locked, 0, 0, group);
+	struct seat *seat = data;
+
+	if (seat->state)
+		xkb_state_update_mask(seat->state, depressed, latched, locked, 0, 0, group);
 	return;
 }
 
-static void keyboard_repeat_info(void * data __attribute__((unused)),
-		struct wl_keyboard * keyboard __attribute__((unused)), int32_t rate, int32_t delay)
+static void keyboard_repeat_info(void * data, struct wl_keyboard * keyboard __attribute__((unused)),
+		int32_t rate, int32_t delay)
 {
-	wl.repeat_rate = rate > 0 ? rate : 0;
-	wl.repeat_delay = delay > 0 ? delay : 0;
-	if (!wl.repeat_rate)
-		wl.repeating = 0;
+	struct seat *seat = data;
+
+	seat->repeat_rate = rate > 0 ? rate : 0;
+	seat->repeat_delay = delay > 0 ? delay : 0;
+	if (!seat->repeat_rate)
+		seat->repeating = 0;
 	return;
 }
 
@@ -1236,11 +1265,12 @@ static void touch_down(void * data __attribute__((unused)), struct wl_touch * to
 	if (wl.touch_focus)
 		return;
 	wl.input_serial = serial;
+	wl.input_seat = wl.touch_seat;
 	wl.touch_focus = find_surface(surface);
 	wl.touch_id = id;
 	wl.pointer_x = wl_fixed_to_int(x);
 	wl.pointer_y = wl_fixed_to_int(y);
-	pointer_event(wl.touch_focus, ButtonPress, 1, wl.pointer_x, wl.pointer_y);
+	pointer_event(wl.touch_seat, wl.touch_focus, ButtonPress, 1, wl.pointer_x, wl.pointer_y);
 	return;
 }
 
@@ -1249,7 +1279,7 @@ static void touch_up(void * data __attribute__((unused)), struct wl_touch * touc
 {
 	if (id != wl.touch_id)
 		return;
-	pointer_event(wl.touch_focus, ButtonRelease, 1, wl.pointer_x, wl.pointer_y);
+	pointer_event(wl.touch_seat, wl.touch_focus, ButtonRelease, 1, wl.pointer_x, wl.pointer_y);
 	wl.touch_focus = NULL;
 	return;
 }
@@ -1262,7 +1292,7 @@ static void touch_motion(void * data __attribute__((unused)),
 		return;
 	wl.pointer_x = wl_fixed_to_int(x);
 	wl.pointer_y = wl_fixed_to_int(y);
-	pointer_event(wl.touch_focus, MotionNotify, 0, wl.pointer_x, wl.pointer_y);
+	pointer_event(wl.touch_seat, wl.touch_focus, MotionNotify, 0, wl.pointer_x, wl.pointer_y);
 	return;
 }
 
@@ -1286,15 +1316,17 @@ static const struct wl_touch_listener touch_listener = {
 	.cancel = touch_cancel,
 };
 
-static void seat_capabilities(void * data __attribute__((unused)), struct wl_seat * seat,
-		uint32_t capabilities)
+static void seat_capabilities(void * data, struct wl_seat * proxy, uint32_t capabilities)
 {
+	struct seat *seat = data;
+
 	if ((capabilities & WL_SEAT_CAPABILITY_POINTER) && !wl.pointer) {
-		wl.pointer = wl_seat_get_pointer(seat);
+		wl.pointer = wl_seat_get_pointer(proxy);
+		wl.pointer_seat = seat;
 		wl_pointer_add_listener(wl.pointer, &pointer_listener, NULL);
 		if (wl.cursor_manager)
 			wl.cursor_device = wp_cursor_shape_manager_v1_get_pointer(wl.cursor_manager, wl.pointer);
-	} else if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && wl.pointer) {
+	} else if (!(capabilities & WL_SEAT_CAPABILITY_POINTER) && wl.pointer_seat == seat) {
 		if (wl.cursor_device) {
 			wp_cursor_shape_device_v1_destroy(wl.cursor_device);
 			wl.cursor_device = NULL;
@@ -1302,32 +1334,36 @@ static void seat_capabilities(void * data __attribute__((unused)), struct wl_sea
 		pointer_leave(NULL, wl.pointer, 0, NULL);
 		wl_pointer_release(wl.pointer);
 		wl.pointer = NULL;
+		wl.pointer_seat = NULL;
 	}
-	if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !wl.keyboard) {
-		wl.keyboard = wl_seat_get_keyboard(seat);
-		wl_keyboard_add_listener(wl.keyboard, &keyboard_listener, NULL);
-	} else if (!(capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && wl.keyboard) {
-		wl_keyboard_release(wl.keyboard);
-		wl.keyboard = NULL;
-		wl.keyboard_focus = NULL;
-		wl.repeating = 0;
+	if ((capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && !seat->keyboard) {
+		seat->keyboard = wl_seat_get_keyboard(proxy);
+		wl_keyboard_add_listener(seat->keyboard, &keyboard_listener, seat);
+	} else if (!(capabilities & WL_SEAT_CAPABILITY_KEYBOARD) && seat->keyboard) {
+		wl_keyboard_release(seat->keyboard);
+		seat->keyboard = NULL;
+		seat->keyboard_focus = NULL;
+		seat->repeating = 0;
 	}
 	if ((capabilities & WL_SEAT_CAPABILITY_TOUCH) && !wl.touch) {
-		wl.touch = wl_seat_get_touch(seat);
+		wl.touch = wl_seat_get_touch(proxy);
+		wl.touch_seat = seat;
 		wl_touch_add_listener(wl.touch, &touch_listener, NULL);
-	} else if (!(capabilities & WL_SEAT_CAPABILITY_TOUCH) && wl.touch) {
+	} else if (!(capabilities & WL_SEAT_CAPABILITY_TOUCH) && wl.touch_seat == seat) {
 		touch_cancel(NULL, wl.touch);
 		wl_touch_release(wl.touch);
 		wl.touch = NULL;
+		wl.touch_seat = NULL;
 	}
 	return;
 }
 
-static void seat_name(void * data __attribute__((unused)), struct wl_seat * seat __attribute__((unused)),
-		const char * name)
+static void seat_name(void * data, struct wl_seat * proxy __attribute__((unused)), const char * name)
 {
-	free(wl.seat_name);
-	wl.seat_name = estrdup((char *) name);
+	struct seat *seat = data;
+
+	free(seat->name);
+	seat->name = estrdup((char *) name);
 	return;
 }
 
@@ -1335,6 +1371,37 @@ static const struct wl_seat_listener seat_listener = {
 	.capabilities = seat_capabilities,
 	.name = seat_name,
 };
+
+static void seat_create(uint32_t id)
+{
+	struct seat *seat = emalloc(sizeof(*seat));
+
+	memset(seat, 0, sizeof(*seat));
+	seat->id = id;
+	if (wl.compose_table)
+		seat->compose = xkb_compose_state_new(wl.compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
+	seat->proxy = wl_registry_bind(wl.registry, id, &wl_seat_interface, 5);
+	wl_seat_add_listener(seat->proxy, &seat_listener, seat);
+	wl_list_insert(wl.seats.prev, &seat->link);
+	return;
+}
+
+static void seat_destroy(struct seat * seat)
+{
+	seat_capabilities(seat, seat->proxy, 0);
+	if (wl.input_seat == seat) {
+		wl.input_seat = NULL;
+		wl.input_serial = 0;
+	}
+	wl_seat_destroy(seat->proxy);
+	xkb_compose_state_unref(seat->compose);
+	xkb_state_unref(seat->state);
+	xkb_keymap_unref(seat->keymap);
+	free(seat->name);
+	wl_list_remove(&seat->link);
+	free(seat);
+	return;
+}
 
 static void output_geometry(void * data, struct wl_output * proxy __attribute__((unused)),
 		int32_t x __attribute__((unused)), int32_t y __attribute__((unused)),
@@ -1429,10 +1496,8 @@ static void registry_global(void * data __attribute__((unused)), struct wl_regis
 	else if (!strcmp(interface, xdg_wm_base_interface.name)) {
 		wl.shell = wl_registry_bind(registry, name, &xdg_wm_base_interface, 1);
 		xdg_wm_base_add_listener(wl.shell, &shell_listener, NULL);
-	} else if (!strcmp(interface, wl_seat_interface.name) && version >= 5 && !wl.seat) {
-		wl.seat_id = name;
-		wl.seat = wl_registry_bind(registry, name, &wl_seat_interface, 5);
-		wl_seat_add_listener(wl.seat, &seat_listener, NULL);
+	} else if (!strcmp(interface, wl_seat_interface.name) && version >= 5) {
+		seat_create(name);
 	} else if (!strcmp(interface, wp_viewporter_interface.name)) {
 		wl.viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
 	} else if (!strcmp(interface, wp_fractional_scale_manager_v1_interface.name)) {
@@ -1457,6 +1522,7 @@ static void registry_remove(void * data __attribute__((unused)),
 		struct wl_registry * registry __attribute__((unused)), uint32_t name)
 {
 	struct output *output, *next;
+	struct seat *seat, *next_seat;
 
 	wl_list_for_each_safe(output, next, &wl.outputs, link) {
 		if (output->name == name) {
@@ -1468,15 +1534,12 @@ static void registry_remove(void * data __attribute__((unused)),
 			free(output);
 		}
 	}
-	if (wl.seat && name == wl.seat_id) {
-		if (menu_root)
-			feh_menu_hide(menu_root, True);
-		seat_capabilities(NULL, wl.seat, 0);
-		wl_seat_destroy(wl.seat);
-		wl.seat = NULL;
-		free(wl.seat_name);
-		wl.seat_name = NULL;
-		wl.input_serial = 0;
+	wl_list_for_each_safe(seat, next_seat, &wl.seats, link) {
+		if (seat->id == name) {
+			if (menu_root && wl.input_seat == seat)
+				feh_menu_hide(menu_root, True);
+			seat_destroy(seat);
+		}
 	}
 	return;
 }
@@ -1501,6 +1564,7 @@ int feh_wl_init(void)
 {
 	wl_list_init(&wl.outputs);
 	wl_list_init(&wl.surfaces);
+	wl_list_init(&wl.seats);
 	wl.display = wl_display_connect(NULL);
 	if (!wl.display)
 		return(0);
@@ -1509,8 +1573,6 @@ int feh_wl_init(void)
 		eprintf("Cannot initialize xkbcommon");
 	wl.compose_table = xkb_compose_table_new_from_locale(wl.xkb, setlocale(LC_CTYPE, NULL),
 		XKB_COMPOSE_COMPILE_NO_FLAGS);
-	if (wl.compose_table)
-		wl.compose = xkb_compose_state_new(wl.compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
 	wl.registry = wl_display_get_registry(wl.display);
 	wl_registry_add_listener(wl.registry, &registry_listener, NULL);
 	if (wl_display_roundtrip(wl.display) < 0 || wl_display_roundtrip(wl.display) < 0)
@@ -1527,13 +1589,12 @@ int feh_wl_init(void)
 void feh_wl_shutdown(void)
 {
 	struct output *output, *next;
+	struct seat *seat, *next_seat;
 
 	if (!wl.display)
 		return;
-	seat_capabilities(NULL, wl.seat, 0);
-	if (wl.seat)
-		wl_seat_destroy(wl.seat);
-	free(wl.seat_name);
+	wl_list_for_each_safe(seat, next_seat, &wl.seats, link)
+		seat_destroy(seat);
 	if (wl.cursor_manager)
 		wp_cursor_shape_manager_v1_destroy(wl.cursor_manager);
 	if (wl.cursor_surface)
@@ -1559,10 +1620,7 @@ void feh_wl_shutdown(void)
 		wl_compositor_destroy(wl.compositor);
 	if (wl.registry)
 		wl_registry_destroy(wl.registry);
-	xkb_compose_state_unref(wl.compose);
 	xkb_compose_table_unref(wl.compose_table);
-	xkb_state_unref(wl.state);
-	xkb_keymap_unref(wl.keymap);
 	xkb_context_unref(wl.xkb);
 	wl_display_disconnect(wl.display);
 	wl.display = NULL;
@@ -1592,6 +1650,7 @@ int feh_wl_iteration(int block)
 	struct timespec wait_time, *wait_ptr = NULL;
 	sigset_t signals, old_signals;
 	struct surface *s;
+	struct seat *seat;
 
 	if (!initialized) {
 		initialized = 1;
@@ -1615,13 +1674,15 @@ int feh_wl_iteration(int block)
 			feh_handle_timer();
 	}
 	timers_running = opt.mode == MODE_NORMAL && !opt.paused;
-	if (wl.repeating && wl.keyboard_focus && wl.repeat_rate > 0) {
-		if (now >= wl.repeat_at) {
-			wl.repeat_at = now + 1.0 / wl.repeat_rate;
-			emit_key(wl.repeat_key);
+	wl_list_for_each(seat, &wl.seats, link) {
+		if (!seat->repeating || !seat->keyboard_focus || seat->repeat_rate <= 0)
+			continue;
+		if (now >= seat->repeat_at) {
+			seat->repeat_at = now + 1.0 / seat->repeat_rate;
+			emit_key(seat, seat->repeat_key);
 		}
-		if (wl.repeating && (timeout < 0 || wl.repeat_at - now < timeout))
-			timeout = fmax(0, wl.repeat_at - now);
+		if (seat->repeating && (timeout < 0 || seat->repeat_at - now < timeout))
+			timeout = fmax(0, seat->repeat_at - now);
 	}
 	if (!window_num || sig_exit)
 		return(0);
